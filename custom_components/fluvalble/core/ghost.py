@@ -26,12 +26,15 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+import contextlib
 import logging
 import time
 
 from homeassistant.components import bluetooth
 from homeassistant.core import HomeAssistant
 from homeassistant.util import slugify
+
+from . import CONF_RECOVERY_OUTLET, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -62,17 +65,21 @@ class GhostLinkWatch:
         address: str,
         last_holder: Callable[[], str | None],
         is_closing: Callable[[], bool],
+        *,
+        outlet_getter: Callable[[], str | None] | None = None,
     ) -> None:
         """Start watching; the silence clock begins now.
 
         `last_holder` returns the ESPHome node name of the proxy that last
         held the link (read live). `is_closing` is the Device's shutdown
-        latch: once it is true this watch never acts again.
+        latch: once it is true this watch never acts again. `outlet_getter`
+        optionally names a controllable mains switch feeding the fixture.
         """
         self._hass = hass
         self._address = address
         self._last_holder = last_holder
         self._is_closing = is_closing
+        self._outlet_getter = outlet_getter
         # Since when the light has had no session from us and been heard by
         # nobody; None while a session is up or once it advertised.
         self._silent_since: float | None = time.monotonic()
@@ -115,6 +122,62 @@ class GhostLinkWatch:
     def _must_stop(self, abort: Callable[[], bool]) -> bool:
         return self._is_closing() or abort()
 
+    def _unpowered_outlet(self) -> str | None:
+        """Return the recovery outlet entity_id if it is explicitly off right now."""
+        if self._hass is None:
+            return None
+        states = getattr(self._hass, "states", None)
+        if states is None:
+            return None
+        outlet = self._outlet_getter() if self._outlet_getter is not None else None
+        if not outlet:
+            config_entries = getattr(self._hass, "config_entries", None)
+            if config_entries is not None:
+                with contextlib.suppress(Exception):
+                    target_mac = self._address.strip().upper()
+                    for entry in config_entries.async_entries(DOMAIN):
+                        mac = str((getattr(entry, "data", None) or {}).get("mac", "")).strip().upper()
+                        if mac == target_mac:
+                            outlet = (getattr(entry, "options", None) or {}).get(CONF_RECOVERY_OUTLET)
+                            break
+        if not outlet:
+            return None
+        with contextlib.suppress(Exception):
+            state_obj = states.get(outlet)
+            if state_obj is not None and getattr(state_obj, "state", None) == "off":
+                return str(outlet)
+        return None
+
+    def _holder_full_of_other_links(self, holder: str) -> bool:
+        """Return True when every slot on `holder` is actively allocated to sibling BLE devices."""
+        if self._hass is None or not holder:
+            return False
+        with contextlib.suppress(Exception):
+            from habluetooth import get_manager  # noqa: PLC0415
+
+            wanted = holder.strip().lower()
+            holder_sources: set[str] = {wanted}
+            for scanner in bluetooth.async_current_scanners(self._hass) or ():
+                for attr in ("adapter", "source", "name"):
+                    val = getattr(scanner, attr, None)
+                    if isinstance(val, str) and (
+                        val.strip().lower() == wanted or val.split(" (")[0].strip().lower() == wanted
+                    ):
+                        src = getattr(scanner, "source", None)
+                        if isinstance(src, str):
+                            holder_sources.add(src.strip().lower())
+            target_mac = self._address.strip().upper()
+            for alloc in get_manager().async_current_allocations() or ():
+                src = str(getattr(alloc, "source", "") or "").strip().lower()
+                if src not in holder_sources:
+                    continue
+                slots = int(getattr(alloc, "slots", 0) or 0)
+                free = int(getattr(alloc, "free", 0) or 0)
+                allocated = {str(a).strip().upper() for a in (getattr(alloc, "allocated", None) or ())}
+                if slots > 0 and free == 0 and target_mac not in allocated and len(allocated) >= slots:
+                    return True
+        return False
+
     async def free_silent_ghost(self, abort: Callable[[], bool]) -> None:
         """Run one release pass if the light has been silent long enough.
 
@@ -133,10 +196,19 @@ class GhostLinkWatch:
             self._next_try = self._silent_since + GHOST_SILENCE
         if now < self._next_try:
             return
+        unpowered = self._unpowered_outlet()
+        if unpowered:
+            self._next_try = now + GHOST_SILENCE
+            self.last_try = f"silent; {unpowered} is off"
+            return
+        holder = self._last_holder()
+        if holder and self._holder_full_of_other_links(holder):
+            self._next_try = now + GHOST_SILENCE
+            self.last_try = f"silent; all slots on {holder} carry other active links"
+            return
         pause = GHOST_RETRY[min(self._tries, len(GHOST_RETRY) - 1)]
         self._next_try = now + pause
         self._tries += 1
-        holder = self._last_holder()
         service = f"{slugify(holder)}_{GHOST_ACTION}" if holder else ""
         if not service or not self._hass.services.has_service("esphome", service):
             self.last_try = f"silent; {holder or 'no proxy known'} cannot free a link"

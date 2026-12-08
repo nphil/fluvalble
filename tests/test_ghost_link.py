@@ -399,3 +399,29 @@ def test_device_wires_the_watch_to_the_recorded_proxy_and_exposes_diagnostics():
         "ghost_links_freed": 0,
         "last_ghost_try": None,
     }
+
+
+def test_unpowered_recovery_outlet_skips_proxy_handle_sweep():
+    asyncio.run(_async_test_unpowered_recovery_outlet_skips_proxy_handle_sweep())
+
+
+async def _async_test_unpowered_recovery_outlet_skips_proxy_handle_sweep():
+    light = FakeLight(ghosted=True)
+    proxy = FakeProxy(light, frees_handle=0)
+    states = {"switch.aquarium_light_outlet": SimpleNamespace(state="off")}
+    hass = SimpleNamespace(services=proxy, states=states)
+    watch = GhostLinkWatch(
+        hass,
+        ADDRESS,
+        lambda: PROXY,
+        lambda: False,
+        outlet_getter=lambda: "switch.aquarium_light_outlet",
+    )
+
+    with _patched(light):
+        await asyncio.sleep(ghost_module.GHOST_SILENCE + 0.05)
+        await watch.free_silent_ghost(lambda: False)
+
+    assert proxy.calls == []
+    assert watch.last_try == "silent; switch.aquarium_light_outlet is off"
+
